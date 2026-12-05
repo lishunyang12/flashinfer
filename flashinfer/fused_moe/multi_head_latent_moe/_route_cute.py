@@ -8,7 +8,7 @@ Per (token t, head h): ``logits[e] = x[t, h] . gate[h, e]`` with the fp32 gate s
 top-k (ties to the lowest expert index), ``probs`` = selected scores L1-normalised times ``route_scale``. With ``counts`` /
 ``ranks`` the router also takes each slot's rank inside its (head, expert) group (the plan's input).
 
-Portable kernel, CTA = 8 warps, one head, 64 tokens, all (padded) experts (E <= 256):
+Portable kernel, CTA = 8 warps, one head, 64 tokens, all (padded) experts (up to 512 on SM120/121, otherwise 256):
 
 - operands: x chunks [64 tokens x 64 d] and weight units [E_pad experts x 32 d] of one term (2-stage ring) are copied with
   cp.async into swizzled shared tiles; ldmatrix -> mma.sync m16n8k16 bf16, fp32 accumulators (warps 2 x 4, each 32 tokens x 64
@@ -641,11 +641,13 @@ def _compiled(
     )
 
 
-def supports_route(dim: int, experts: int, top_k: int) -> bool:
+def supports_route(
+    dim: int, experts: int, top_k: int, max_experts: int = MAX_EXPERTS
+) -> bool:
     return (
         dim % CHUNK_D == 0
         and dim > 0
-        and 1 <= experts <= MAX_EXPERTS
+        and 1 <= experts <= max_experts
         and 1 <= top_k <= min(experts, 32)
     )
 
@@ -673,9 +675,14 @@ def _route_launch(
     """Router launch. ``idx`` / ``probs``: optional preallocated flat outputs [T*H*K] (int32 / fp32); returned as [T*H, K]."""
     tokens, heads, dim = x.shape
     experts = router3.shape[2]
-    if not supports_route(dim, experts, top_k):
+    device = (
+        x.device.index if x.device.index is not None else torch.cuda.current_device()
+    )
+    major, sms = _device_info(device)
+    max_experts = 512 if major == 12 else MAX_EXPERTS
+    if not supports_route(dim, experts, top_k, max_experts):
         raise ValueError(
-            f"router needs D % {CHUNK_D} == 0, E <= {MAX_EXPERTS}, top_k <= min(E, 32); got D={dim} E={experts} K={top_k}"
+            f"router needs D % {CHUNK_D} == 0, E <= {max_experts}, top_k <= min(E, 32); got D={dim} E={experts} K={top_k}"
         )
     if idx is None:
         idx = torch.empty(tokens * heads * top_k, dtype=torch.int32, device=x.device)
@@ -685,9 +692,6 @@ def _route_launch(
     if tokens == 0:
         return idx.view(-1, top_k), probs.view(-1, top_k)
     rank = counts is not None
-    device = (
-        x.device.index if x.device.index is not None else torch.cuda.current_device()
-    )
     args = (
         x.contiguous().view(tokens * heads, dim),
         router3.view(-1, dim),
@@ -701,7 +705,6 @@ def _route_launch(
         float(route_scale),
         float(norm_eps),
     )
-    major, sms = _device_info(device)
     if major == 10 and not _KNOBS.get("portable"):
         from ._route_cute_sm100 import compiled_sm100
 
@@ -718,6 +721,8 @@ def _route_launch(
         )
         return idx.view(-1, top_k), probs.view(-1, top_k)
     cfg = dict(_PORTABLE_CFG.get(major, _PORTABLE_CFG[12]))
+    if major == 12 and experts > MAX_EXPERTS:
+        cfg.update(passes=4, min_blocks=1)
     cfg.update(
         (k, v)
         for k, v in _KNOBS.items()

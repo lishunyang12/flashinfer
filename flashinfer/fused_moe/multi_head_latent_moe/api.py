@@ -95,7 +95,7 @@ def prepare_weights(
 
     ``w_gate`` / ``w_up`` [H*E, D, I] and ``w_down`` [H*E, I, D] bf16 (``y = x @ W``), ``router_weight`` fp32 [H, E, D].
     ``backend``: ``"auto"`` (the CuTe DSL backend of this GPU) or its name (``"sm90"``, ``"sm100"``, ``"sm120"``); another
-    architecture's backend or an unsupported shape (SM120: D = 256; SM100: D % 128 == 0, I % 128 == 0; SM90: see
+    architecture's backend or an unsupported shape (SM120: D in {256, 512}, I % 16 == 0; SM100: D % 128 == 0, I % 128 == 0; SM90: see
     ``_sm90.supports_sm90``) raises ``ValueError``, an unsupported GPU ``NotImplementedError``.
     """
     _, experts, dim = router_weight.shape
@@ -146,7 +146,7 @@ def _check_weights(
     shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
         "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
         "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm120": ((groups, inter // 16, 12288),),
+        "sm120": ((groups, inter // 16, 48 * dim),),
     }[weights.backend]
     got = tuple(tuple(w.shape) for w in weights.experts)
     if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
@@ -257,7 +257,9 @@ def multi_head_latent_moe(
         expert_bias,
         top_k,
         route_scale,
-        backend.BLOCK_M,
+        backend.BLOCK_M_64
+        if weights.backend == "sm120" and dim == 512
+        else backend.BLOCK_M,
         norm_eps,
         units,
     )

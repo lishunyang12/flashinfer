@@ -53,7 +53,8 @@ def _make_trace(backend, return_routing):
     ]
     if backend == "sm120":
         axes["expert_chunks"] = Const(abbrev="c")
-        axes["packed_width"] = Const(value=12288, abbrev="")
+        axes["packed_width"] = Const(abbrev="")
+        constraints.append("packed_width == 48 * head_dim")
         inputs["packed_experts"] = Tensor(
             ["expert_groups", "expert_chunks", "packed_width"],
             param="weights",
